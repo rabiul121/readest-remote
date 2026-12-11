@@ -15,6 +15,7 @@ import time
 import threading
 import hashlib
 import ssl
+import webbrowser
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -31,14 +32,85 @@ if sys.stderr is None:
 HOST = "0.0.0.0"
 PORT = 18765
 HTTP_PORT = 18766
+PASSCODE_SETUP_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4f6fb">
+  <title>Set phone connection passcode - Readest Remote</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; background: #f4f6fb; color: #1a1c20; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px; box-sizing: border-box; }
+    main { width: min(100%, 380px); padding: 24px; border-radius: 18px; background: #fff; box-shadow: 0 8px 32px #0002; }
+    h1 { margin: 0 0 8px; font-size: 22px; }
+    p { color: #5d6572; line-height: 1.5; }
+    label { display: block; margin-top: 16px; font-weight: 600; }
+    input { box-sizing: border-box; width: 100%; height: 48px; margin-top: 6px; padding: 0 12px; border: 1px solid #747b87; border-radius: 10px; font: inherit; font-size: 20px; letter-spacing: .2em; }
+    button { width: 100%; height: 48px; margin-top: 22px; border: 0; border-radius: 12px; background: #365eaa; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+    button:disabled { opacity: .6; cursor: wait; }
+    #status { min-height: 24px; margin-bottom: 0; }
+    @media (prefers-color-scheme: dark) { :root { background: #111318; color: #e3e2e9; } main { background: #1b1b20; } p { color: #c3c6d0; } input { background: #24262d; color: inherit; border-color: #747b87; } button { background: #b1c5ff; color: #1b305e; } }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Set phone passcode</h1>
+    <p>Choose a passcode between 4 and 8 digits, then enter the same code in the Readest Remote app on your phone.</p>
+    <form id="passcode-form">
+      <label for="passcode">4-8 digit passcode</label>
+      <input id="passcode" type="password" inputmode="numeric" pattern="[0-9]{4,8}" minlength="4" maxlength="8" autocomplete="new-password" required>
+      <label for="confirmation">Confirm passcode</label>
+      <input id="confirmation" type="password" inputmode="numeric" pattern="[0-9]{4,8}" minlength="4" maxlength="8" autocomplete="new-password" required>
+      <button id="save" type="submit">Save passcode</button>
+    </form>
+    <p id="status" role="status" aria-live="polite"></p>
+  </main>
+  <script>
+    const form = document.getElementById('passcode-form');
+    const passcode = document.getElementById('passcode');
+    const confirmation = document.getElementById('confirmation');
+    const save = document.getElementById('save');
+    const status = document.getElementById('status');
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (passcode.value !== confirmation.value) {
+        status.textContent = 'The passcodes do not match.';
+        confirmation.focus();
+        return;
+      }
+      save.disabled = true;
+      status.textContent = 'Saving passcode...';
+      try {
+        const response = await fetch('/local/passcode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ passcode: passcode.value, confirmation: confirmation.value })
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Could not save passcode.');
+        status.textContent = 'Passcode saved. Enter it in the Android app.';
+        form.reset();
+      } catch (error) {
+        status.textContent = error.message || 'Could not save passcode.';
+      } finally {
+        save.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>"""
 DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()), "ReadestRemote")
 CERT_FILE = os.path.join(DATA_DIR, "receiver-cert.pem")
 KEY_FILE = os.path.join(DATA_DIR, "receiver-key.pem")
 DEVICES_FILE = os.path.join(DATA_DIR, "paired_devices.json")
+PASSCODE_FILE = os.path.join(DATA_DIR, "connection_passcode.json")
+DISCOVERY_PORT = 18767
 APP_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 REMOTE_UI_FILE = os.path.join(APP_DIR, "remote_ui.html")
-PAIR_LOCK = threading.Lock()
-PAIRING = {"code": None, "expires": 0.0, "attempts": 0}
+PASSCODE_LOCK = threading.Lock()
+PASSCODE_STATE = {"salt": None, "digest": None, "failed_attempts": 0, "locked_until": 0.0}
+PASSCODE_ITERATIONS = 310000
 
 def ensure_identity():
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -61,15 +133,92 @@ def ensure_identity():
             pass
     with open(CERT_FILE, "rb") as f:
         cert = x509.load_pem_x509_certificate(f.read())
+    load_connection_passcode()
     fingerprint = cert.fingerprint(hashes.SHA256()).hex()
     return fingerprint
 
-def create_pairing_code():
-    code = secrets.token_urlsafe(24)
-    expires = time.time() + 180
-    with PAIR_LOCK:
-        PAIRING.update(code=code, expires=expires, attempts=0)
-    return code, expires
+def load_connection_passcode():
+    try:
+        with open(PASSCODE_FILE, "r", encoding="utf-8") as f:
+            config = json.load(f)
+    except FileNotFoundError:
+        with PASSCODE_LOCK:
+            PASSCODE_STATE.update(salt=None, digest=None, failed_attempts=0, locked_until=0.0)
+        return
+    try:
+        salt = bytes.fromhex(config["salt"])
+        digest = bytes.fromhex(config["digest"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError("The saved connection passcode is invalid. Set it again from the receiver tray.") from error
+    if len(salt) != 16 or len(digest) != 32:
+        raise ValueError("The saved connection passcode is invalid. Set it again from the receiver tray.")
+    with PASSCODE_LOCK:
+        PASSCODE_STATE.update(salt=salt, digest=digest, failed_attempts=0, locked_until=0.0)
+
+def set_connection_passcode(passcode):
+    if not 4 <= len(passcode) <= 8 or not passcode.isascii() or not passcode.isdigit():
+        raise ValueError("Passcode must contain 4 to 8 digits.")
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", passcode.encode("ascii"), salt, PASSCODE_ITERATIONS)
+    os.makedirs(DATA_DIR, exist_ok=True)
+    temporary = PASSCODE_FILE + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as f:
+        json.dump({"salt": salt.hex(), "digest": digest.hex()}, f)
+    os.replace(temporary, PASSCODE_FILE)
+    try:
+        os.chmod(PASSCODE_FILE, 0o600)
+    except OSError:
+        pass
+    with PASSCODE_LOCK:
+        PASSCODE_STATE.update(salt=salt, digest=digest, failed_attempts=0, locked_until=0.0)
+
+def verify_connection_passcode(passcode):
+    with PASSCODE_LOCK:
+        if PASSCODE_STATE["salt"] is None:
+            return False, "Set a 4-8 digit connection passcode from the receiver tray first."
+        remaining = PASSCODE_STATE["locked_until"] - time.time()
+        if remaining > 0:
+            return False, f"Too many incorrect attempts. Try again in {int(remaining) + 1} seconds."
+        valid = False
+        if 4 <= len(passcode) <= 8 and passcode.isascii() and passcode.isdigit():
+            candidate = hashlib.pbkdf2_hmac(
+                "sha256", passcode.encode("ascii"), PASSCODE_STATE["salt"], PASSCODE_ITERATIONS
+            )
+            valid = secrets.compare_digest(candidate, PASSCODE_STATE["digest"])
+        if valid:
+            PASSCODE_STATE.update(failed_attempts=0, locked_until=0.0)
+            return True, ""
+        PASSCODE_STATE["failed_attempts"] += 1
+        if PASSCODE_STATE["failed_attempts"] >= 5:
+            PASSCODE_STATE.update(failed_attempts=0, locked_until=time.time() + 60)
+            return False, "Too many incorrect attempts. Try again in 60 seconds."
+        return False, "Incorrect 4-8 digit connection passcode."
+
+def serve_discovery(discovery_socket, stop_event):
+    request = b"readest-remote-discovery-v1"
+    while not stop_event.is_set():
+        try:
+            message, address = discovery_socket.recvfrom(128)
+        except socket.timeout:
+            continue
+        except OSError as error:
+            if stop_event.is_set():
+                return
+            print(f"Listener discovery stopped unexpectedly: {error}")
+            return
+        try:
+            if message != request or not ipaddress.ip_address(address[0]).is_private:
+                continue
+            response = json.dumps({
+                "type": "readest-remote-discovery",
+                "version": 1,
+                "port": PORT,
+                "fingerprint": certificate_fingerprint(),
+                "hosts": local_ipv4_addresses()[:16],
+            }, separators=(",", ":")).encode("utf-8")
+            discovery_socket.sendto(response, address)
+        except OSError as error:
+            print(f"Could not reply to a listener discovery request: {error}")
 
 def certificate_fingerprint():
     with open(CERT_FILE, "rb") as f:
@@ -132,26 +281,6 @@ def local_ipv4_addresses():
         if value not in unique:
             unique.append(value)
     return unique
-
-def address_summary(addresses=None):
-    if addresses is None:
-        addresses = local_ipv4_addresses()
-    if not addresses:
-        return "No IPv4 address found"
-    suffix = f" (+{len(addresses) - 1} more)" if len(addresses) > 1 else ""
-    return f"{addresses[0]}:{PORT}{suffix}"
-
-def copy_to_clipboard(text):
-    if os.name != "nt":
-        return False
-    try:
-        subprocess.run(
-            ["clip.exe"], input=text, text=True, check=True, timeout=3,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        return True
-    except (OSError, subprocess.SubprocessError):
-        return False
 
 # Windows virtual-key codes
 VK_LEFT = 0x25
@@ -383,16 +512,7 @@ def ensure_readest_focus():
     return windows[0]
 
 def launch_readest():
-    """Focus Readest if it is already running, or launch it on the interactive desktop.
-
-    When the receiver runs as a service / background process it lives on a
-    non-interactive window station.  Calling os.startfile() or Popen() from
-    that context creates the child process on the same non-interactive station,
-    so its windows never appear on the user's screen.  Instead we register a
-    one-shot Task Scheduler job and immediately run it; the Task Scheduler
-    executes the task on the user's interactive session (Session 1, WinSta0).
-    """
-    ensure_interactive_desktop()
+    """Focus Readest if running, otherwise open it in the current user session."""
     windows = readest_windows()
     if windows:
         user32.ShowWindow(windows[0], SW_RESTORE)
@@ -401,48 +521,12 @@ def launch_readest():
     executable = readest_executable()
     if not executable:
         return False
-    task_name = "ReadestRemoteLaunch"
-    work_dir = os.path.dirname(executable)
     try:
-        # Register the task (overwrite any stale entry), run it, then delete it.
-        subprocess.run(
-            ["schtasks", "/create", "/f",
-             "/tn", task_name,
-             "/tr", f'"{executable}"',
-             "/sc", "once",
-             "/st", "00:00",
-             "/it"],          # /it = only when user is logged in (interactive)
-            check=True,
-            capture_output=True,
-            timeout=10,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        subprocess.run(
-            ["schtasks", "/run", "/tn", task_name],
-            check=True,
-            capture_output=True,
-            timeout=10,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        subprocess.run(
-            ["schtasks", "/delete", "/f", "/tn", task_name],
-            capture_output=True,
-            timeout=10,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        return True
-    except Exception:
-        # Fallback: best-effort Popen (works when already on interactive station)
-        try:
-            subprocess.Popen(
-                [executable],
-                cwd=work_dir,
-                close_fds=True,
-                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-            )
-            return True
-        except OSError:
-            return False
+        os.startfile(executable)
+    except OSError as error:
+        print(f"Could not launch Readest at {executable}: {error}")
+        raise
+    return True
 
 def close_readest():
     windows = readest_windows()
@@ -727,9 +811,10 @@ def cycle_readest_theme():
 
 class Handler(BaseHTTPRequestHandler):
     def end_headers(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Device-Id, X-Device-Token")
+        if self.path.split("?", 1)[0] not in ("/passcode", "/local/passcode"):
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Device-Id, X-Device-Token")
         super().end_headers()
 
     def do_OPTIONS(self):
@@ -745,15 +830,34 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def is_local_browser_request(self):
+        return (
+            self.server.server_address[0] == "127.0.0.1"
+            and self.client_address[0] == "127.0.0.1"
+            and self.headers.get("Host", "").lower() == f"127.0.0.1:{HTTP_PORT}"
+        )
+
     def do_GET(self):
         path = self.path.split("?", 1)[0]
-        if path == "/health":
+        if path == "/passcode":
+            if not self.is_local_browser_request():
+                self.send_json(403, {"ok": False, "error": "Passcode setup is available only on this laptop."})
+                return
+            body = PASSCODE_SETUP_PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                "connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+            )
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/health":
             self.send_json(200, {"ok": True, "service": "Readest Remote"})
-        elif path == "/verify":
-            if self.authorized():
-                self.send_json(200, {"ok": True, "service": "Readest Remote", "authenticated": True})
-            else:
-                self.send_json(401, {"ok": False, "error": "Unauthorized"})
         elif path in ("/", "/remote-ui"):
             if not self.authorized():
                 self.send_json(401, {"ok": False, "error": "Unauthorized"})
@@ -791,24 +895,48 @@ class Handler(BaseHTTPRequestHandler):
                     secrets.compare_digest(hashlib.sha256(token.encode()).hexdigest(), record["token_hash"]))
 
     def do_POST(self):
+        if self.path == "/local/passcode":
+            if (not self.is_local_browser_request()
+                    or self.headers.get("Origin") != f"http://127.0.0.1:{HTTP_PORT}"):
+                self.send_json(403, {"ok": False, "error": "Passcode setup is available only on this laptop."})
+                return
+            if self.headers.get_content_type() != "application/json":
+                self.send_json(415, {"ok": False, "error": "Expected a JSON request."})
+                return
+            try:
+                data = self.read_body()
+                passcode = data.get("passcode")
+                confirmation = data.get("confirmation")
+                if not isinstance(passcode, str) or not isinstance(confirmation, str):
+                    raise ValueError("Enter and confirm a passcode between 4 and 8 digits.")
+                if not 4 <= len(passcode) <= 8 or not passcode.isascii() or not passcode.isdigit():
+                    raise ValueError("Passcode must contain 4 to 8 digits.")
+                if not secrets.compare_digest(passcode, confirmation):
+                    raise ValueError("The passcodes do not match.")
+                set_connection_passcode(passcode)
+            except (ValueError, UnicodeDecodeError) as error:
+                self.send_json(400, {"ok": False, "error": str(error)})
+                return
+            except OSError as error:
+                print(f"Could not save the connection passcode: {error}")
+                self.send_json(500, {"ok": False, "error": "Could not save the passcode. Check receiver permissions."})
+                return
+            self.send_json(200, {"ok": True})
+            return
         if self.path == "/pair":
             try:
                 data = self.read_body()
                 device_id = str(data.get("device_id", ""))[:100]
-                code = str(data.get("pairing_code", ""))
-                if not device_id:
-                    raise ValueError("Missing device id")
+                passcode = str(data.get("passcode", ""))
+                if not device_id or "passcode" not in data:
+                    raise ValueError("Missing device id or passcode")
             except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
                 self.send_json(400, {"ok": False, "error": "Invalid pairing request"})
                 return
-            with PAIR_LOCK:
-                valid = (PAIRING["code"] is not None and time.time() < PAIRING["expires"] and
-                         PAIRING["attempts"] < 5 and secrets.compare_digest(code, PAIRING["code"]))
-                PAIRING["attempts"] += 1
-                if valid:
-                    PAIRING.update(code=None, expires=0.0, attempts=0)
+            valid, error = verify_connection_passcode(passcode)
             if not valid:
-                self.send_json(401, {"ok": False, "error": "Pairing code is invalid or expired"})
+                status = 429 if error.startswith("Too many incorrect attempts") else 401
+                self.send_json(status, {"ok": False, "error": error})
                 return
             token = secrets.token_urlsafe(32)
             devices = load_devices()
@@ -833,8 +961,13 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if action == "launch_readest":
-            if not launch_readest():
-                self.send_json(404, {"ok": False, "error": "Could not find Readest.exe in its usual install locations or App Paths"})
+            try:
+                launched = launch_readest()
+            except OSError as error:
+                self.send_json(500, {"ok": False, "error": f"Could not launch Readest: {error}"})
+                return
+            if not launched:
+                self.send_json(404, {"ok": False, "error": "Readest.exe was not found. Install Readest and try again."})
                 return
         elif action == "close_readest":
             if not close_readest():
@@ -981,6 +1114,9 @@ class ServerController:
         self.http_server = None
         self.thread = None
         self.http_thread = None
+        self.discovery_socket = None
+        self.discovery_thread = None
+        self.discovery_stop = threading.Event()
         self.lock = threading.Lock()
 
     @property
@@ -992,6 +1128,24 @@ class ServerController:
             if self.server is not None:
                 return
             self.server = make_server()
+            try:
+                self.discovery_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                self.discovery_socket.settimeout(0.5)
+                self.discovery_socket.bind((HOST, DISCOVERY_PORT))
+            except OSError:
+                self.server.server_close()
+                self.server = None
+                if self.discovery_socket is not None:
+                    self.discovery_socket.close()
+                    self.discovery_socket = None
+                raise
+            self.discovery_stop.clear()
+            self.discovery_thread = threading.Thread(
+                target=serve_discovery,
+                args=(self.discovery_socket, self.discovery_stop),
+                daemon=True,
+            )
+            self.discovery_thread.start()
             self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
             self.thread.start()
             try:
@@ -1000,7 +1154,7 @@ class ServerController:
                 self.http_thread.start()
             except OSError as e:
                 print(f"Could not start local HTTP browser bridge on port {HTTP_PORT}: {e}")
-        print(f"Readest Remote receiver listening on port {PORT} (HTTPS) and {HTTP_PORT} (HTTP browser)")
+        print(f"Readest Remote receiver listening on port {PORT} (HTTPS), {DISCOVERY_PORT} (discovery), and {HTTP_PORT} (HTTP browser)")
         addresses = local_ipv4_addresses()
         print(f"Use {addresses[0]} in the Android app." if addresses else "Could not detect a laptop IPv4 address.")
 
@@ -1010,10 +1164,19 @@ class ServerController:
             http_server = self.http_server
             thread = self.thread
             http_thread = self.http_thread
+            discovery_socket = self.discovery_socket
+            discovery_thread = self.discovery_thread
             self.server = None
             self.http_server = None
             self.thread = None
             self.http_thread = None
+            self.discovery_socket = None
+            self.discovery_thread = None
+            self.discovery_stop.set()
+        if discovery_socket is not None:
+            discovery_socket.close()
+            if discovery_thread is not None:
+                discovery_thread.join(timeout=2)
         if http_server is not None:
             http_server.shutdown()
             http_server.server_close()
@@ -1107,7 +1270,6 @@ def install_startup():
             raise SystemExit(f"Could not find pythonw.exe beside {sys.executable}")
         try:
             import pystray  # noqa: F401
-            import qrcode  # noqa: F401
             from PIL import Image  # noqa: F401
             import cryptography  # noqa: F401
         except ImportError:
@@ -1135,6 +1297,26 @@ def remove_startup():
     else:
         print("Readest Remote auto-start is not installed.")
     remove_user_shortcuts()
+
+
+def configure_connection_passcode(icon, _item):
+    try:
+        opened = webbrowser.open(f"http://127.0.0.1:{HTTP_PORT}/passcode", new=2)
+    except (webbrowser.Error, OSError) as error:
+        message = f"Could not open passcode setup in a browser: {error}"
+        print(message)
+        try:
+            icon.notify(message, "Readest Remote")
+        except (AttributeError, OSError):
+            pass
+        return
+    if not opened:
+        message = "Could not open a browser. Visit http://127.0.0.1:18766/passcode on this laptop."
+        print(message)
+        try:
+            icon.notify(message, "Readest Remote")
+        except (AttributeError, OSError):
+            pass
 
 
 def tray_image():
@@ -1170,72 +1352,22 @@ def run_tray():
         raise SystemExit("Tray mode needs dependencies. Run: py -m pip install -r requirements.txt")
 
     controller = ServerController()
-    controller.start()
-    address_cache = {"items": local_ipv4_addresses()}
-
-    def refresh_addresses():
-        address_cache["items"] = local_ipv4_addresses()
-        return address_cache["items"]
-
+    try:
+        controller.start()
+    except (OSError, ValueError) as error:
+        ctypes.windll.user32.MessageBoxW(
+            None,
+            f"Could not start the Readest Remote listener: {error}",
+            "Readest Remote",
+            0x10,
+        )
+        kernel32.CloseHandle(mutex)
+        return
     def exit_app(icon, _item):
         controller.stop()
         icon.stop()
 
-    def refresh_address(icon, _item):
-        addresses = refresh_addresses()
-        current = address_summary(addresses)
-        icon.title = f"Readest Remote · {current}"
-        icon.update_menu()
-        try:
-            icon.notify(f"Current receiver address: {current}", "Readest Remote")
-        except Exception:
-            pass
-
-    def show_manual_address(icon, _item):
-        addresses = refresh_addresses()
-        preferred = addresses[0] if addresses else "No IPv4 address detected"
-        all_addresses = "\n".join(addresses) if addresses else "Check your Wi-Fi connection."
-        code, expires = create_pairing_code()
-        message = (
-            f"Preferred laptop IP: {preferred}\nPort: {PORT}\n\n"
-            f"Temporary pairing code (valid 3 minutes):\n{code}\n\n"
-            f"Receiver certificate SHA-256:\n{certificate_fingerprint()}\n\n"
-            "Enter these values in Android Connection settings.\n\n"
-            f"Detected IPv4 addresses:\n{all_addresses}"
-        )
-        icon.title = f"Readest Remote · {address_summary(addresses)}"
-        icon.update_menu()
-        ctypes.windll.user32.MessageBoxW(None, message, "Readest Remote · Manual connection", 0x40)
-
-    def copy_primary_ip(icon, _item):
-        addresses = refresh_addresses()
-        icon.title = f"Readest Remote · {address_summary(addresses)}"
-        if not addresses:
-            message = "No IPv4 address is available to copy."
-        elif copy_to_clipboard(addresses[0]):
-            message = f"Copied {addresses[0]} to the clipboard. Port: {PORT}."
-        else:
-            message = "Could not copy the address to the clipboard."
-        try:
-            icon.notify(message, "Readest Remote")
-        except Exception:
-            print(message)
-
-    def copy_all_ips(icon, _item):
-        addresses = refresh_addresses()
-        icon.title = f"Readest Remote · {address_summary(addresses)}"
-        message = "No IPv4 addresses are available." if not addresses else (
-            "Copied all IPv4 addresses." if copy_to_clipboard("\r\n".join(addresses))
-            else "Could not copy the addresses to the clipboard."
-        )
-        try:
-            icon.notify(message, "Readest Remote")
-        except Exception:
-            print(message)
-
     def revoke_all_devices(icon, _item):
-        # Tray callbacks run on a background thread. Force this confirmation
-        # dialog to the foreground so its buttons receive clicks immediately.
         answer = ctypes.windll.user32.MessageBoxW(
             None, "This will disconnect every paired phone. Continue?", "Revoke paired phones", 0x52024
         )
@@ -1243,71 +1375,15 @@ def run_tray():
             save_devices({})
             try:
                 icon.notify("All paired phone credentials have been revoked.", "Readest Remote")
-            except Exception:
+            except (AttributeError, OSError):
                 pass
-
-    def show_pairing_qr(icon, _item):
-        addresses = refresh_addresses()
-        if not addresses:
-            try:
-                icon.notify("No laptop IPv4 address is available.", "Readest Remote")
-            except Exception:
-                pass
-            return
-        host = addresses[0]
-        icon.title = f"Readest Remote · {host}:{PORT}"
-        code, expires = create_pairing_code()
-        payload = json.dumps({
-            "type": "readest-remote-pairing",
-            "version": 2,
-            "host": host,
-            "port": PORT,
-            "fingerprint": certificate_fingerprint(),
-            "pairing_code": code,
-            "expires_at": int(expires),
-        }, separators=(",", ":"))
-        try:
-            import qrcode
-            from PIL import Image, ImageDraw, ImageFont
-
-            qr = qrcode.QRCode(box_size=10, border=4)
-            qr.add_data(payload)
-            qr.make(fit=True)
-            qr_image = qr.make_image(fill_color="#14233b", back_color="white").convert("RGB")
-            canvas_width = max(480, qr_image.width + 40)
-            canvas = Image.new("RGB", (canvas_width, qr_image.height + 118), "white")
-            draw = ImageDraw.Draw(canvas)
-            font = ImageFont.load_default()
-            draw.text((20, 16), "Readest Remote pairing", fill="#14233b", font=font)
-            draw.text((20, 38), f"Laptop IP: {host}    Port: {PORT}", fill="#14233b", font=font)
-            draw.text((20, 60), "One-time code expires in 3 minutes; TLS certificate is pinned.", fill="#14233b", font=font)
-            canvas.paste(qr_image, ((canvas_width - qr_image.width) // 2, 88))
-            path = os.path.join(tempfile.gettempdir(), f"readest_remote_pairing_{os.getpid()}.png")
-            canvas.save(path)
-            os.startfile(path)
-            try:
-                icon.notify("One-time pairing QR opened. It expires in 3 minutes.", "Readest Remote")
-            except Exception:
-                pass
-        except ImportError:
-            try:
-                icon.notify("QR support is missing. Run: py -m pip install -r requirements.txt", "Readest Remote")
-            except Exception:
-                print("QR support is missing. Install requirements.txt.")
-        except OSError as error:
-            try:
-                icon.notify(f"Could not open pairing QR: {error}", "Readest Remote")
-            except Exception:
-                print(f"Could not open pairing QR: {error}")
 
     menu = pystray.Menu(
         pystray.MenuItem(lambda _item: "Receiver running" if controller.running else "Receiver stopped", None, enabled=False),
-        pystray.MenuItem(lambda _item: f"Laptop address: {address_summary(address_cache['items'])}", None, enabled=False),
-        pystray.MenuItem("Refresh IP address", refresh_address),
-        pystray.MenuItem("Show IP for manual entry", show_manual_address),
-        pystray.MenuItem("Copy laptop IP", copy_primary_ip, enabled=lambda _item: bool(address_cache["items"])),
-        pystray.MenuItem("Copy all IPv4 addresses", copy_all_ips, enabled=lambda _item: bool(address_cache["items"])),
-        pystray.MenuItem("Show pairing QR", show_pairing_qr, enabled=lambda _item: bool(address_cache["items"])),
+        pystray.MenuItem(
+            "Set or change 4-8 digit connection passcode",
+            configure_connection_passcode,
+        ),
         pystray.MenuItem("Revoke all paired phones", revoke_all_devices),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Start receiver", lambda _icon, _item: controller.start(), enabled=lambda _item: not controller.running),
@@ -1315,7 +1391,7 @@ def run_tray():
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Exit", exit_app),
     )
-    icon = pystray.Icon("Readest Remote", tray_image(), f"Readest Remote · {address_summary(address_cache['items'])}", menu)
+    icon = pystray.Icon("Readest Remote", tray_image(), "Readest Remote", menu)
     try:
         icon.run()
     finally:
@@ -1324,26 +1400,18 @@ def run_tray():
 
 
 def run_console():
-    server = make_server()
-    http_server = None
-    try:
-        http_server = make_http_server()
-        threading.Thread(target=http_server.serve_forever, daemon=True).start()
-    except OSError as e:
-        print(f"Could not start local HTTP browser bridge on port {HTTP_PORT}: {e}")
-    print(f"Readest Remote receiver listening on port {PORT} (HTTPS) and {HTTP_PORT} (HTTP)")
-    print("HTTPS receiver ready. Open the tray menu and show a pairing QR.")
+    controller = ServerController()
+    controller.start()
+    print(f"Readest Remote receiver listening on port {PORT} (HTTPS), {DISCOVERY_PORT} (discovery), and {HTTP_PORT} (HTTP)")
+    print("HTTPS receiver ready. Run with --tray to set a phone connection passcode.")
     print(f"Browser controller available at: http://127.0.0.1:{HTTP_PORT}/")
     print("Press Ctrl+C to stop.")
     try:
-        server.serve_forever()
+        controller.server.serve_forever()
     except KeyboardInterrupt:
         print("\nStopping receiver...")
     finally:
-        if http_server is not None:
-            http_server.shutdown()
-            http_server.server_close()
-        server.server_close()
+        controller.stop()
 
 
 if __name__ == "__main__":

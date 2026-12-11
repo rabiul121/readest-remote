@@ -3,10 +3,13 @@ package com.example.readestremote
 import android.app.NotificationManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
-import android.content.ClipboardManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.wifi.WifiManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -18,8 +21,8 @@ import android.content.pm.PackageManager
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.text.InputType
+import android.text.InputFilter
 import android.text.method.PasswordTransformationMethod
-import android.text.method.SingleLineTransformationMethod
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -38,13 +41,12 @@ import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.TextView
 import org.json.JSONObject
-import com.google.zxing.integration.android.IntentIntegrator
 import androidx.activity.ComponentActivity
-import androidx.activity.result.ActivityResultLauncher
-import com.journeyapps.barcodescanner.ScanContract
-import com.journeyapps.barcodescanner.ScanOptions
 import java.net.HttpURLConnection
-import java.net.URL
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.SocketTimeoutException
 import java.security.KeyStore
 import java.util.Base64
 import java.util.concurrent.Executors
@@ -58,19 +60,15 @@ class MainActivity : ComponentActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("remote_settings", MODE_PRIVATE) }
 
-    private lateinit var hostInput: EditText
-    private lateinit var portInput: EditText
-    private lateinit var tokenInput: EditText
-    private lateinit var fingerprintInput: EditText
-    private lateinit var qrPayloadInput: EditText
-    private lateinit var qrScanLauncher: ActivityResultLauncher<ScanOptions>
+    private lateinit var passcodeInput: EditText
     private var remoteWebView: WebView? = null
     private lateinit var status: TextView
     private lateinit var statusDot: View
-    private lateinit var saveButton: Button
-    private var tokenVisible = false
-    private var scannedFingerprint = ""
-    private var scannedPairingCode = ""
+    private lateinit var connectButton: Button
+    private var discoveredReceivers = emptyList<DiscoveredReceiver>()
+    private var selectedReceiverHost: String? = null
+    private var discoveryStatus = "Searching starts automatically on this screen."
+    private var discoveryInProgress = false
     private var busy = false
     private var themeMode = THEME_AUTO
     private var readingMode = MODE_NORMAL
@@ -126,13 +124,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
-            if (result.contents.isNullOrBlank()) {
-                updateStatus("Scanner closed without decoded text. Try again or use Pair from clipboard.", palette.danger)
-            } else {
-                handlePairingQr(result.contents)
-            }
-        }
         themeMode = prefs.getString(KEY_THEME_MODE, THEME_AUTO) ?: THEME_AUTO
         // Start with Normal selected in the remote UI. Keep the last successful
         // receiver mode separately so the next command can deactivate it.
@@ -141,12 +132,11 @@ class MainActivity : ComponentActivity() {
         showSettings = !hasSavedPairing()
         syncPinnedNotification()
         renderUi()
+        if (showSettings) discoverReceivers()
     }
 
     private fun renderUi() {
-        val hostDraft = if (::hostInput.isInitialized) hostInput.text.toString() else prefs.getString(KEY_HOST, "") ?: ""
-        val portDraft = if (::portInput.isInitialized) portInput.text.toString() else prefs.getString(KEY_PORT, "18765") ?: "18765"
-        val tokenDraft = if (::tokenInput.isInitialized) tokenInput.text.toString() else ""
+        val passcodeDraft = if (::passcodeInput.isInitialized) passcodeInput.text.toString() else ""
         val colors = palette
         window.statusBarColor = colors.background
         window.navigationBarColor = colors.background
@@ -204,7 +194,7 @@ class MainActivity : ComponentActivity() {
             setTextColor(colors.foreground)
         }, matchWrap())
         titleBlock.addView(TextView(this).apply {
-            text = if (showSettings) "Pair your phone with the Windows receiver" else "A simple remote for your reading session"
+            text = if (showSettings) "Find your laptop and connect with its 4-8 digit passcode" else "A simple remote for your reading session"
             textSize = 13f
             setTextColor(colors.muted)
             setPadding(0, dp(3), 0, 0)
@@ -237,6 +227,7 @@ class MainActivity : ComponentActivity() {
             topRow.addView(iconButton(R.drawable.ic_settings, "Connection settings", colors) {
                 showSettings = true
                 renderUi()
+                discoverReceivers()
             }, LinearLayout.LayoutParams(dp(46), dp(46)).apply { marginStart = dp(4) })
         }
         content.addView(topRow, matchWrap())
@@ -495,106 +486,41 @@ class MainActivity : ComponentActivity() {
 
         content.addView(sectionLabel("LAPTOP CONNECTION", colors), topMargin(22))
         val setupCard = card(colors)
-        val addressRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        hostInput = field("Laptop Wi-Fi IP", colors).apply {
-            setText(hostDraft)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        setupCard.addView(actionButton(
+            if (discoveryInProgress) "Searching..." else "Search for laptop",
+            "Search the current Wi-Fi network for your Readest Remote receiver",
+            colors,
+        ) { discoverReceivers() }, matchWrap())
+        setupCard.addView(TextView(this).apply {
+            text = discoveryStatus
+            textSize = 13f
+            setTextColor(colors.muted)
+            setPadding(0, dp(8), 0, dp(4))
+        }, matchWrap())
+        discoveredReceivers.forEach { receiver ->
+            val selected = receiver.host == selectedReceiverHost
+            setupCard.addView(actionButton(
+                "${if (selected) "✓ " else ""}Laptop (${receiver.host})",
+                "Select the receiver at ${receiver.host}",
+                colors,
+            ) {
+                selectedReceiverHost = receiver.host
+                renderUi()
+            }, topMargin(4))
         }
-        portInput = field("Port", colors).apply {
-            setText(portDraft)
-            inputType = InputType.TYPE_CLASS_NUMBER
-        }
-        addressRow.addView(hostInput, LinearLayout.LayoutParams(0, dp(54), 1f).apply { marginEnd = dp(8) })
-        addressRow.addView(portInput, LinearLayout.LayoutParams(dp(105), dp(54)))
-        setupCard.addView(addressRow, matchWrap())
-        setupCard.addView(actionButton("▦  Scan secure pairing QR", "Scan the receiver QR to securely pair this phone", colors) {
-            scanPairingQr()
-        }, topMargin(8))
-        qrPayloadInput = field("Or paste the QR text from another scanner", colors).apply {
-            setSingleLine(false)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            minLines = 2
-            maxLines = 3
-            gravity = Gravity.TOP or Gravity.START
-        }
-        setupCard.addView(qrPayloadInput, topMargin(8))
-        setupCard.addView(actionButton("Pair using pasted QR text", "Pair using raw QR text pasted into the box above", colors) {
-            val raw = qrPayloadInput.text.toString().trim()
-            if (raw.isBlank()) updateStatus("The QR text box is empty. Paste the full QR text into it first.", palette.danger)
-            else handlePairingQr(raw)
-        }, topMargin(6))
-        setupCard.addView(actionButton("Pair from clipboard", "Read and pair using QR text copied to the clipboard", colors) {
-            val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-            val raw = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
-            if (raw.isBlank()) updateStatus("Clipboard is empty. In the QR scanner, copy the full decoded text first.", palette.danger)
-            else {
-                qrPayloadInput.setText(raw)
-                handlePairingQr(raw)
-            }
-        }, topMargin(6))
-
-        fingerprintInput = field("Receiver certificate SHA-256 fingerprint", colors).apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            setText(prefs.getString(KEY_FINGERPRINT, "") ?: "")
-        }
-        setupCard.addView(fingerprintInput, topMargin(8))
-
-        val tokenRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        tokenInput = field("One-time pairing code (from QR or tray)", colors).apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        passcodeInput = field("4-8 digit passcode set on the laptop", colors).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            filters = arrayOf(InputFilter.LengthFilter(8))
             transformationMethod = PasswordTransformationMethod.getInstance()
-            setText(tokenDraft)
+            setText(passcodeDraft)
             setSelection(text.length)
         }
-        tokenRow.addView(tokenInput, LinearLayout.LayoutParams(0, dp(54), 1f).apply { marginEnd = dp(6) })
-        val reveal = TextView(this).apply {
-            text = "Show"
-            textSize = 13f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(colors.accent)
-            gravity = Gravity.CENTER
-            setPadding(dp(8), dp(10), dp(6), dp(10))
-            setOnClickListener {
-                tokenVisible = !tokenVisible
-                tokenInput.transformationMethod = if (tokenVisible) SingleLineTransformationMethod.getInstance()
-                else PasswordTransformationMethod.getInstance()
-                tokenInput.setSelection(tokenInput.text.length)
-                text = if (tokenVisible) "Hide" else "Show"
-            }
+        setupCard.addView(passcodeInput, topMargin(8))
+        connectButton = actionButton("Connect", "Connect to the selected laptop using its 4-8 digit passcode", colors) {
+            connectWithPasscode()
         }
-        tokenRow.addView(reveal, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(54)))
-        setupCard.addView(tokenRow, topMargin(8))
-
-        val setupActions = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        saveButton = Button(this).apply {
-            text = "Save pairing"
-            isAllCaps = false
-            textSize = 14f
-            setTextColor(colors.accentText)
-            backgroundTintList = ColorStateList.valueOf(colors.accent)
-            setOnClickListener {
-                savePairing(showMessage = true)
-            }
-        }
-        setupActions.addView(saveButton, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(8) })
-        val testButton = Button(this).apply {
-            text = "Test connection"
-            isAllCaps = false
-            textSize = 14f
-            setTextColor(colors.foreground)
-            backgroundTintList = ColorStateList.valueOf(colors.raised)
-            setOnClickListener { sendHealthCheck() }
-        }
-        setupActions.addView(testButton, LinearLayout.LayoutParams(0, dp(48), 1f))
-        setupCard.addView(setupActions, topMargin(10))
-
-        addStatusLine(setupCard, colors, "Scan the QR in the receiver tray. Manual pairing uses the one-time code and fingerprint shown there.")
+        setupCard.addView(connectButton, topMargin(8))
+        addStatusLine(setupCard, colors, "Set the same 4-8 digit passcode on the laptop. Keep both devices on the same Wi-Fi.")
         content.addView(setupCard, topMargin(8))
 
         setContentView(scroll)
@@ -620,7 +546,7 @@ class MainActivity : ComponentActivity() {
             var conn: HttpURLConnection? = null
             try {
                 val (host, port, fingerprint, token, deviceId) = details
-                conn = PinnedHttp.open(host, port, fingerprint, "/remote-ui").apply {
+                conn = PinnedHttp.open(host, port, fingerprint, "/remote-ui", preferredWifiNetwork()).apply {
                     requestMethod = "GET"
                     connectTimeout = 4000
                     readTimeout = 5000
@@ -680,6 +606,7 @@ class MainActivity : ComponentActivity() {
                 disposeRemoteUi()
                 showSettings = true
                 renderUi()
+                discoverReceivers()
             }
         }
 
@@ -976,64 +903,237 @@ class MainActivity : ComponentActivity() {
     private fun isLight(color: Int): Boolean = Color.red(color) * 299 + Color.green(color) * 587 + Color.blue(color) * 114 > 150000
 
     private data class Connection(val host: String, val port: Int, val fingerprint: String, val token: String, val deviceId: String)
+    private data class DiscoveredReceiver(
+        val host: String,
+        val hosts: List<String>,
+        val port: Int,
+        val fingerprint: String,
+    )
 
     private fun connectionDetails(): Connection? {
-        val editing = showSettings && ::hostInput.isInitialized && ::portInput.isInitialized && ::tokenInput.isInitialized
-        val host = if (editing) hostInput.text.toString().trim() else (prefs.getString(KEY_HOST, "") ?: "").trim()
-        val portText = if (editing) portInput.text.toString().trim() else prefs.getString(KEY_PORT, "") ?: ""
+        val host = (prefs.getString(KEY_HOST, "") ?: "").trim()
+        val portText = prefs.getString(KEY_PORT, "") ?: ""
         val port = portText.toIntOrNull()
         val fingerprint = prefs.getString(KEY_FINGERPRINT, "") ?: ""
         val token = readStoredSecret()
         val deviceId = prefs.getString(KEY_DEVICE_ID, "") ?: ""
         if (host.isBlank() || port == null || port !in 1..65535 || fingerprint.isBlank() || token.isBlank() || deviceId.isBlank()) {
-            updateStatus("Scan the receiver QR and pair this phone first.", palette.danger)
+            updateStatus("Find the laptop and connect with its 4-8 digit passcode first.", palette.danger)
             return null
         }
         return Connection(host, port, fingerprint, token, deviceId)
     }
 
-    private fun savePairing(showMessage: Boolean): Boolean {
-        if (!::hostInput.isInitialized || !::portInput.isInitialized || !::tokenInput.isInitialized) return false
-        val host = hostInput.text.toString().trim()
-        val port = portInput.text.toString().trim().toIntOrNull()
-        val code = if (scannedPairingCode.isNotBlank()) scannedPairingCode else tokenInput.text.toString().trim()
-        val fingerprint = if (scannedFingerprint.isNotBlank()) scannedFingerprint else fingerprintInput.text.toString().trim()
-        if (host.isBlank() || port == null || port !in 1..65535 || code.isBlank() || fingerprint.isBlank()) {
-            if (showMessage) updateStatus("Enter the address, one-time code, and receiver fingerprint.", palette.danger)
+    private fun connectWithPasscode(): Boolean {
+        if (busy) return false
+        val receiver = discoveredReceivers.firstOrNull { it.host == selectedReceiverHost }
+            ?: discoveredReceivers.firstOrNull()
+        if (receiver == null) {
+            updateStatus("Find the laptop on this Wi-Fi before connecting.", palette.danger)
             return false
         }
+        val passcode = passcodeInput.text.toString()
+        if (passcode.length !in 4..8 || !passcode.all { it in '0'..'9' }) {
+            updateStatus("Enter the 4-8 digit passcode set on the laptop.", palette.danger)
+            return false
+        }
+        return startPairing(receiver.hosts, receiver.port, receiver.fingerprint, passcode)
+    }
+
+    private fun startPairing(
+        hosts: List<String>,
+        port: Int,
+        fingerprint: String,
+        passcode: String,
+    ): Boolean {
         setBusy(true)
-        updateStatus("Pairing securely with receiver…", palette.muted)
+        updateStatus("Connecting securely to the laptop…", palette.muted)
         val deviceId = prefs.getString(KEY_DEVICE_ID, null) ?: java.util.UUID.randomUUID().toString()
         executor.execute {
-            var conn: HttpURLConnection? = null
-            try {
-                conn = PinnedHttp.open(host, port, fingerprint, "/pair").apply {
-                    requestMethod = "POST"; doOutput = true
-                    setRequestProperty("Content-Type", "application/json")
+            var pairing: Pair<String, String>? = null
+            var lastError: Exception? = null
+            for (candidateHost in hosts) {
+                var conn: HttpURLConnection? = null
+                var responseReceived = false
+                try {
+                    conn = PinnedHttp.open(candidateHost, port, fingerprint, "/pair", preferredWifiNetwork()).apply {
+                        requestMethod = "POST"; doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                    }
+                    val request = JSONObject().put("passcode", passcode).put("device_id", deviceId)
+                        .put("device_name", android.os.Build.MODEL ?: "Android device").toString().toByteArray(Charsets.UTF_8)
+                    conn.outputStream.use { it.write(request) }
+                    val statusCode = conn.responseCode
+                    responseReceived = true
+                    val result = JSONObject((if (statusCode in 200..299) conn.inputStream else conn.errorStream).bufferedReader().use { it.readText() })
+                    if (statusCode != 200) throw IllegalStateException(result.optString("error", "Pairing rejected"))
+                    pairing = candidateHost to result.getString("device_token")
+                    break
+                } catch (error: Exception) {
+                    lastError = error
+                    if (responseReceived) break
+                } finally {
+                    conn?.disconnect()
                 }
-                val request = JSONObject().put("pairing_code", code).put("device_id", deviceId)
-                    .put("device_name", android.os.Build.MODEL ?: "Android device").toString().toByteArray(Charsets.UTF_8)
-                conn.outputStream.use { it.write(request) }
-                val statusCode = conn.responseCode
-                val result = JSONObject((if (statusCode in 200..299) conn.inputStream else conn.errorStream).bufferedReader().use { it.readText() })
-                if (statusCode != 200) throw IllegalStateException(result.optString("error", "Pairing rejected"))
-                val pairedToken = result.getString("device_token")
-                prefs.edit().putString(KEY_HOST, host).putString(KEY_PORT, port.toString())
-                    .putString(KEY_FINGERPRINT, fingerprint).putString(KEY_DEVICE_ID, deviceId)
-                    .putString(KEY_SECRET, encryptSecret(pairedToken)).apply()
+            }
+            val paired = pairing
+            if (paired == null) {
                 runOnUiThread {
-                    setBusy(false); showSettings = false; scannedPairingCode = ""; renderUi()
-                    updateStatus("This phone is securely paired.", palette.success)
+                    setBusy(false)
+                    updateStatus(lastError?.message ?: "Pairing failed.", palette.danger)
                 }
-            } catch (error: Exception) {
-                runOnUiThread { setBusy(false); updateStatus(error.message ?: "Pairing failed.", palette.danger) }
-            } finally { conn?.disconnect() }
+                return@execute
+            }
+            val (connectedHost, pairedToken) = paired
+            prefs.edit().putString(KEY_HOST, connectedHost).putString(KEY_PORT, port.toString())
+                .putString(KEY_FINGERPRINT, fingerprint).putString(KEY_DEVICE_ID, deviceId)
+                .putString(KEY_SECRET, encryptSecret(pairedToken)).apply()
+            runOnUiThread {
+                setBusy(false); showSettings = false; renderUi()
+                updateStatus("Connected to the laptop.", palette.success)
+            }
         }
         return true
     }
 
-    private fun savePairingQuietly() { /* Credentials are saved only after receiver pairing succeeds. */ }
+    private fun discoverReceivers() {
+        if (discoveryInProgress || !showSettings) return
+        discoveryInProgress = true
+        discoveryStatus = "Searching this Wi-Fi network…"
+        renderUi()
+        executor.execute {
+            val receivers = linkedMapOf<String, DiscoveredReceiver>()
+            var scanError: String? = null
+            var multicastLock: WifiManager.MulticastLock? = null
+            try {
+                val wifiManager = applicationContext.getSystemService(WIFI_SERVICE) as? WifiManager
+                val wifiNetwork = preferredWifiNetwork()
+                multicastLock = wifiManager
+                    ?.createMulticastLock("ReadestRemoteDiscovery")
+                multicastLock?.setReferenceCounted(false)
+                multicastLock?.acquire()
+                DatagramSocket().use { socket ->
+                    wifiNetwork?.bindSocket(socket)
+                    socket.broadcast = true
+                    socket.soTimeout = 200
+                    val destinations = linkedSetOf(InetAddress.getByName("255.255.255.255"))
+                    wifiManager?.dhcpInfo?.let { dhcp ->
+                        if (dhcp.ipAddress != 0 && dhcp.netmask != 0) {
+                            val broadcast = dhcp.ipAddress or dhcp.netmask.inv()
+                            val bytes = ByteArray(4) { index -> (broadcast ushr (index * 8)).toByte() }
+                            destinations.add(InetAddress.getByAddress(bytes))
+                        }
+                    }
+                    val request = DISCOVERY_REQUEST.toByteArray(Charsets.UTF_8)
+                    val deadline = android.os.SystemClock.elapsedRealtime() + DISCOVERY_DURATION_MS
+                    var nextRequest = 0L
+                    while (android.os.SystemClock.elapsedRealtime() < deadline) {
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (now >= nextRequest) {
+                            destinations.forEach { destination ->
+                                socket.send(DatagramPacket(request, request.size, destination, DISCOVERY_PORT))
+                            }
+                            nextRequest = now + DISCOVERY_INTERVAL_MS
+                        }
+                        val responsePacket = DatagramPacket(ByteArray(512), 512)
+                        try {
+                            socket.receive(responsePacket)
+                            parseDiscoveryResponse(responsePacket)?.let { receiver ->
+                                val previous = receivers[receiver.fingerprint]
+                                receivers[receiver.fingerprint] = if (previous == null) receiver else previous.copy(
+                                    hosts = (previous.hosts + receiver.hosts).distinct(),
+                                )
+                            }
+                        } catch (_: SocketTimeoutException) {
+                            Unit
+                        }
+                    }
+                }
+            } catch (error: java.io.IOException) {
+                scanError = error.message ?: "check Wi-Fi access"
+            } catch (error: SecurityException) {
+                scanError = error.message ?: "local network access was blocked"
+            } finally {
+                if (multicastLock?.isHeld == true) multicastLock.release()
+            }
+            val discoveryError = scanError
+            runOnUiThread {
+                discoveryInProgress = false
+                val previousSelection = selectedReceiverHost
+                discoveredReceivers = receivers.values.toList()
+                selectedReceiverHost = discoveredReceivers.firstOrNull { it.host == previousSelection }?.host
+                    ?: discoveredReceivers.firstOrNull()?.host
+                discoveryStatus = when {
+                    discoveryError != null -> "Network scan failed: $discoveryError"
+                    discoveredReceivers.isEmpty() -> "No laptop found. Check same Wi-Fi and Windows Firewall."
+                    discoveredReceivers.size == 1 -> "Found your laptop. Enter its 4-8 digit passcode."
+                    else -> "Found ${discoveredReceivers.size} laptops. Select yours and enter its passcode."
+                }
+                renderUi()
+            }
+        }
+    }
+
+    private fun parseDiscoveryResponse(packet: DatagramPacket): DiscoveredReceiver? {
+        if (packet.port != DISCOVERY_PORT) return null
+        val host = packet.address.hostAddress ?: return null
+        return try {
+            val response = JSONObject(String(packet.data, packet.offset, packet.length, Charsets.UTF_8))
+            val port = response.optInt("port")
+            val fingerprint = response.optString("fingerprint")
+            if (response.optString("type") != DISCOVERY_TYPE ||
+                response.optInt("version") != DISCOVERY_VERSION ||
+                port !in 1..65535 ||
+                !fingerprint.matches(Regex("[0-9a-fA-F]{64}"))
+            ) {
+                null
+            } else {
+                val hosts = linkedSetOf(host)
+                response.optJSONArray("hosts")?.let { candidates ->
+                    for (index in 0 until minOf(candidates.length(), 16)) {
+                        candidates.optString(index).trim().takeIf(::isIpv4Address)?.let(hosts::add)
+                    }
+                }
+                val orderedHosts = prioritizeWifiAddress(hosts.toList())
+                DiscoveredReceiver(orderedHosts.first(), orderedHosts, port, fingerprint.lowercase())
+            }
+        } catch (_: org.json.JSONException) {
+            null
+        }
+    }
+
+    private fun isIpv4Address(value: String): Boolean {
+        val parts = value.split('.')
+        return parts.size == 4 && parts.all { part ->
+            val octet = part.toIntOrNull()
+            octet != null && octet in 0..255 && part == octet.toString()
+        }
+    }
+
+    private fun preferredWifiNetwork(): Network? {
+        val connectivity = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+        return connectivity.allNetworks.firstOrNull { network ->
+            connectivity.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        }
+    }
+
+    private fun prioritizeWifiAddress(hosts: List<String>): List<String> {
+        val dhcp = (applicationContext.getSystemService(WIFI_SERVICE) as? WifiManager)?.dhcpInfo
+            ?: return hosts
+        if (dhcp.ipAddress == 0 || dhcp.netmask == 0) return hosts
+        fun toDhcpAddress(host: String): Int? {
+            val parts = host.split('.')
+            if (parts.size != 4) return null
+            val octets = parts.map { part -> part.toIntOrNull()?.takeIf { it in 0..255 } ?: return null }
+            return octets.withIndex().fold(0) { value, (index, octet) ->
+                value or (octet shl (index * 8))
+            }
+        }
+        return hosts.withIndex().sortedBy { (_, host) ->
+            val address = toDhcpAddress(host)
+            address == null || (address and dhcp.netmask) != (dhcp.ipAddress and dhcp.netmask)
+        }.map { it.value }
+    }
 
     private fun readStoredSecret(): String = try {
         prefs.getString(KEY_SECRET, null)?.let(::decryptSecret) ?: ""
@@ -1078,90 +1178,6 @@ class MainActivity : ComponentActivity() {
         return String(cipher.doFinal(encrypted), Charsets.UTF_8)
     }
 
-    private fun sendHealthCheck() {
-        val details = connectionDetails() ?: return
-        setBusy(true)
-        updateStatus("Checking receiver and secret…", palette.muted)
-        executor.execute {
-            var conn: HttpURLConnection? = null
-            try {
-                val (host, port, fingerprint, token, deviceId) = details
-                conn = (PinnedHttp.open(host, port, fingerprint, "/verify")).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 3000
-                    readTimeout = 3000
-                    setRequestProperty("X-Device-Token", token)
-                    setRequestProperty("X-Device-Id", deviceId)
-                }
-                val code = conn.responseCode
-                runOnUiThread {
-                    setBusy(false)
-                    when (code) {
-                        200 -> updateStatus("Connected. Receiver and secret are verified.", palette.success)
-                        401 -> updateStatus("Receiver reached, but the secret does not match.", palette.danger)
-                        else -> updateStatus("Receiver replied with HTTP $code.", palette.danger)
-                    }
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    setBusy(false)
-                    updateStatus(connectionError(e), palette.danger)
-                }
-            } finally {
-                conn?.disconnect()
-            }
-        }
-    }
-
-    private fun scanPairingQr() {
-        try {
-            val options = ScanOptions()
-                .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                .setPrompt("Point the camera at the Readest Remote QR code")
-                .setBeepEnabled(false)
-                .setOrientationLocked(false)
-            qrScanLauncher.launch(options)
-        } catch (error: Exception) {
-            updateStatus("Could not start QR scanner (${error.javaClass.simpleName}). You can paste the QR text instead.", palette.danger)
-        }
-    }
-
-    private fun handlePairingQr(rawValue: String) {
-        if (rawValue.isBlank()) {
-            updateStatus("No QR text was read. Paste the full decoded text from another scanner, or try again.", palette.danger)
-            return
-        }
-        try {
-            val pairing = JSONObject(rawValue.trim())
-            require(pairing.optString("type") == QR_TYPE) { "This is not a Readest Remote pairing QR." }
-            require(pairing.optInt("version") == QR_VERSION) { "This QR is from an older receiver. Update the Windows receiver to v1.7.0 or newer." }
-            val host = pairing.optString("host").trim()
-            require(isIpv4Address(host)) { "The QR code does not contain a valid IPv4 address." }
-            val port = pairing.optInt("port", DEFAULT_PORT.toInt())
-            require(port in 1..65535) { "The QR code contains an invalid port." }
-            val fingerprint = pairing.optString("fingerprint")
-            val code = pairing.optString("pairing_code")
-            require(fingerprint.matches(Regex("[0-9a-fA-F]{64}")) && code.isNotBlank()) { "QR is missing secure pairing data." }
-            hostInput.setText(host)
-            portInput.setText(port.toString())
-            tokenInput.setText(code)
-            fingerprintInput.setText(fingerprint.lowercase())
-            scannedFingerprint = fingerprint.lowercase()
-            scannedPairingCode = code
-            savePairing(showMessage = true)
-        } catch (error: Exception) {
-            updateStatus(error.message ?: "Could not read pairing information.", palette.danger)
-        }
-    }
-
-    private fun isIpv4Address(value: String): Boolean {
-        val parts = value.split('.')
-        return parts.size == 4 && parts.all { part ->
-            val octet = part.toIntOrNull()
-            octet != null && octet in 0..255 && part == octet.toString()
-        }
-    }
-
     private fun sendAction(
         action: String,
         updateStatus: Boolean = true,
@@ -1185,7 +1201,7 @@ class MainActivity : ComponentActivity() {
             var conn: HttpURLConnection? = null
             try {
                 val (host, port, fingerprint, token, deviceId) = details
-                conn = (PinnedHttp.open(host, port, fingerprint, "/turn")).apply {
+                conn = (PinnedHttp.open(host, port, fingerprint, "/turn", preferredWifiNetwork())).apply {
                     requestMethod = "POST"
                     connectTimeout = 3000
                     readTimeout = 3000
@@ -1310,7 +1326,7 @@ class MainActivity : ComponentActivity() {
 
     private fun setBusy(value: Boolean) {
         busy = value
-        if (::saveButton.isInitialized) saveButton.isEnabled = !value
+        if (::connectButton.isInitialized) connectButton.isEnabled = !value
     }
 
     private fun togglePinnedNotification() {
@@ -1346,11 +1362,6 @@ class MainActivity : ComponentActivity() {
         } else {
             updateStatus("Allow notifications to pin controls outside the app.", palette.danger)
         }
-    }
-
-    override fun onPause() {
-        savePairingQuietly()
-        super.onPause()
     }
 
     override fun onResume() {
@@ -1398,10 +1409,13 @@ class MainActivity : ComponentActivity() {
         private const val KEY_PORT = "port"
         private const val KEY_SECRET = "secret_encrypted"
         private const val KEY_ALIAS = "readest_remote_pairing_key"
-        private const val QR_TYPE = "readest-remote-pairing"
         private const val KEY_FINGERPRINT = "receiver_fingerprint"
         private const val KEY_DEVICE_ID = "device_id"
-        private const val QR_VERSION = 2
-        private const val DEFAULT_PORT = "18765"
+        private const val DISCOVERY_PORT = 18767
+        private const val DISCOVERY_REQUEST = "readest-remote-discovery-v1"
+        private const val DISCOVERY_TYPE = "readest-remote-discovery"
+        private const val DISCOVERY_VERSION = 1
+        private const val DISCOVERY_DURATION_MS = 2500L
+        private const val DISCOVERY_INTERVAL_MS = 500L
     }
 }

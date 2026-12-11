@@ -16,8 +16,8 @@ android {
         applicationId = "com.example.readestremote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 24
-        versionName = "1.7.8"
+        versionCode = 26
+        versionName = "1.8.0"
     }
 
     buildTypes {
@@ -35,5 +35,4 @@ android {
 
 dependencies {
     implementation("androidx.activity:activity:1.10.1")
-    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 }

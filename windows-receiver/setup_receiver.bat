@@ -10,7 +10,7 @@ if exist "%~dp0ReadestRemoteReceiver.exe" (
     echo.
     echo Setup complete. Readest Remote shortcuts are on the Desktop and Start menu.
     echo Use either shortcut to reopen the receiver after choosing Exit in the tray.
-    echo Scan the pairing QR from the Readest Remote tray icon.
+    echo Set a 4-8 digit passcode from the Readest Remote tray icon.
     pause
     exit /b 0
 )
@@ -32,7 +32,7 @@ if not exist "%PYTHONW%" goto failed
 start "" "%PYTHONW%" "%~dp0receiver.py" --tray
 echo Setup complete. Readest Remote shortcuts are on the Desktop and Start menu.
 echo Use either shortcut to reopen the receiver after choosing Exit in the tray.
-echo Scan the pairing QR from the tray icon.
+echo Set a 4-8 digit passcode from the tray icon.
 pause
 exit /b 0
 :failed
